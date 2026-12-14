@@ -1,0 +1,1 @@
+{"appId":"com.haas.torrent-engine","digest":"sha256:603fbe4494eee1915d94fe1fc3e1db1a23c2d5724764aa08145fb0a63ff36e36","platforms":["linux/amd64","linux/arm64"],"repository":"ghcr.io/alex-de-haas/torrent-engine","version":"0.11.1"}
