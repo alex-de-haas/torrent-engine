@@ -17,7 +17,7 @@ public sealed class EngineLifecycleTests : IDisposable
 
     private readonly List<MonoTorrentEngine> _engines = [];
 
-    private MonoTorrentEngine NewEngine(bool enableDht = true)
+    private MonoTorrentEngine NewEngine(bool enableDht = true, int maxActive = 0)
     {
         var engine = new MonoTorrentEngine(
             new TorrentEngineSettings
@@ -27,6 +27,7 @@ public sealed class EngineLifecycleTests : IDisposable
                 // A high port per instance keeps a stray listener from colliding with the next test.
                 Port = Random.Shared.Next(40000, 60000),
                 EnableDht = enableDht,
+                MaxActiveTorrents = maxActive,
             },
             NullLogger<MonoTorrentEngine>.Instance);
         _engines.Add(engine);
@@ -44,6 +45,90 @@ public sealed class EngineLifecycleTests : IDisposable
             autoStart: false, CancellationToken.None);
 
     private string StateFile => Path.Combine(_appData, "torrent-engine", "engine-state.bin");
+
+    [Fact]
+    public async Task ConcurrentDistinctHashes_CompeteForOneSlot_DuplicateStillRecognized()
+    {
+        var engine = NewEngine(enableDht: false, maxActive: 1);
+        await engine.StartAsync(default);
+        var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<int?> RaceAsync(int seed)
+        {
+            await start.Task;
+            try { await AddAsync(engine, seed); return seed; }
+            catch (TorrentLimitException) { return null; }
+        }
+
+        var adds = new[] { RaceAsync(1), RaceAsync(2) };
+        start.SetResult();
+        var winner = Assert.Single((await Task.WhenAll(adds)).OfType<int>());
+        Assert.Equal(1, engine.TorrentCount);
+        await Assert.ThrowsAsync<DuplicateTorrentException>(() => AddAsync(engine, winner));
+        await engine.RemoveAsync(HashOf(winner), false, default);
+        await AddAsync(engine, 3);
+        Assert.Equal(1, engine.TorrentCount);
+    }
+
+    [Fact]
+    public async Task FailedRegistration_ReleasesBothHashAndSlot()
+    {
+        var engine = NewEngine(enableDht: false, maxActive: 1);
+        await engine.StartAsync(default);
+        var blocked = Path.Combine(_appData, "not-a-directory");
+        Directory.CreateDirectory(_appData);
+        await File.WriteAllTextAsync(blocked, "");
+        await Assert.ThrowsAnyAsync<IOException>(() =>
+            engine.AddAsync(Magnet(1), blocked, new(0, 0), false, default));
+        await AddAsync(engine, 1);
+        Assert.Equal(1, engine.TorrentCount);
+    }
+
+    [Fact]
+    public async Task StartFailure_RemovesPublishedManagerAndReleasesCapacity()
+    {
+        var engine = NewEngine(enableDht: false, maxActive: 1);
+        await engine.StartAsync(default);
+        await Assert.ThrowsAsync<IOException>(() => engine.AddCoreAsync(
+            Magnet(1), Path.Combine(_appData, "downloads"), new(0, 0),
+            _ => Task.FromException(new IOException("Start failure")), default));
+        Assert.Null(engine.GetSnapshot(HashOf(1)));
+        Assert.False(engine.IsEngineRunning);
+        await AddAsync(engine, 1);
+        Assert.Equal(1, engine.TorrentCount);
+    }
+
+    [Fact]
+    public async Task DelayedStartFailure_HoldsOneSlotAndProtectsTheHashAcrossRemoval()
+    {
+        var engine = NewEngine(enableDht: false, maxActive: 2);
+        await engine.StartAsync(default);
+        var starting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var fail = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var first = engine.AddCoreAsync(Magnet(1), Path.Combine(_appData, "downloads"), new(0, 0), async _ =>
+        {
+            starting.SetResult();
+            await fail.Task;
+            throw new IOException("Delayed start failure");
+        }, default);
+
+        try
+        {
+            await starting.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            await AddAsync(engine, 2); // A published manager and its pending start share a slot.
+            await engine.RemoveAsync(HashOf(1), false, default);
+            await Assert.ThrowsAsync<DuplicateTorrentException>(() => AddAsync(engine, 1));
+            await Assert.ThrowsAsync<TorrentLimitException>(() => AddAsync(engine, 3));
+        }
+        finally
+        {
+            fail.SetResult();
+            await Assert.ThrowsAsync<IOException>(() => first);
+        }
+
+        await AddAsync(engine, 1);
+        Assert.NotNull(engine.GetSnapshot(HashOf(1)));
+        Assert.Equal(2, engine.TorrentCount);
+    }
 
     [Fact]
     public async Task Start_WithNothingToRestore_RunsNoEngine()

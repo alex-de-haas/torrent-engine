@@ -33,7 +33,7 @@ public sealed class MonoTorrentEngine : ITorrentEngine, IHostedService, IDisposa
     // Info hashes with an AddAsync in flight. Reserved before the (awaited) engine add so two concurrent
     // adds of the same hash can't both pass the endpoint's snapshot pre-check and race MonoTorrent into an
     // unhandled "already registered" throw — the loser gets a DuplicateTorrentException (→ 409) instead.
-    private readonly ConcurrentDictionary<string, byte> _registering = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _registering = new(StringComparer.OrdinalIgnoreCase);
 
     // Serializes every construction and teardown of the engine, so a concurrent add and remove can neither
     // leak a second instance nor dispose one the other is still using. _engineUsers counts the operations
@@ -429,11 +429,13 @@ public sealed class MonoTorrentEngine : ITorrentEngine, IHostedService, IDisposa
         }
     }
 
-    public async Task<TorrentDescriptor> AddAsync(
-        TorrentSource source, string saveDirectory, TorrentLimits limits, bool autoStart, CancellationToken cancellationToken)
-    {
-        Directory.CreateDirectory(saveDirectory);
+    public Task<TorrentDescriptor> AddAsync(
+        TorrentSource source, string saveDirectory, TorrentLimits limits, bool autoStart, CancellationToken cancellationToken) =>
+        AddCoreAsync(source, saveDirectory, limits, autoStart ? static manager => manager.StartAsync() : null, cancellationToken);
 
+    internal async Task<TorrentDescriptor> AddCoreAsync(
+        TorrentSource source, string saveDirectory, TorrentLimits limits, Func<TorrentManager, Task>? start, CancellationToken cancellationToken)
+    {
         var torrentSettings = BuildTorrentSettings(limits);
 
         // Parse the source (and read its info hash) before touching the engine, so we can atomically reserve
@@ -461,21 +463,22 @@ public sealed class MonoTorrentEngine : ITorrentEngine, IHostedService, IDisposa
                 throw new ArgumentOutOfRangeException(nameof(source));
         }
 
-        // Reserve the hash before touching the engine. TryAdd first (atomic), *then* the _managers check —
-        // ordering matters: a torrent that finished registering on another thread populates _managers before
-        // it releases its reservation, so checking _managers only after we hold the reservation closes the
-        // window where both threads could proceed into MonoTorrent's unhandled "already registered" (500).
-        if (!_registering.TryAdd(infoHash, 0))
+        // Keep the reservation through startup and rollback, even if DELETE removes the published
+        // manager in the meantime. Count each hash once while it is in both collections.
+        lock (_registering)
         {
-            throw new DuplicateTorrentException(infoHash);
+            if (_registering.Contains(infoHash) || _managers.ContainsKey(infoHash))
+                throw new DuplicateTorrentException(infoHash);
+            if (_settings.MaxActiveTorrents > 0 &&
+                _managers.Count + _registering.Count(hash => !_managers.ContainsKey(hash)) >= _settings.MaxActiveTorrents)
+                throw new TorrentLimitException(_settings.MaxActiveTorrents);
+            _registering.Add(infoHash);
         }
 
         try
         {
-            if (_managers.ContainsKey(infoHash))
-            {
-                throw new DuplicateTorrentException(infoHash);
-            }
+            cancellationToken.ThrowIfCancellationRequested();
+            Directory.CreateDirectory(saveDirectory);
 
             // This is the add that brings the engine up when the roster is empty. Holding the use until the
             // finally below means a concurrent remove of the last torrent cannot dispose it mid-add; if this
@@ -504,12 +507,20 @@ public sealed class MonoTorrentEngine : ITorrentEngine, IHostedService, IDisposa
                 // also observes its AddedAt. TryAdd (not indexer assignment) so a value a racing snapshot
                 // already stabilized via AddedAtOf's GetOrAdd is not clobbered with a later timestamp.
                 _addedAt.TryAdd(infoHash, DateTimeOffset.UtcNow);
-                _managers[infoHash] = manager;
                 manager.TorrentStateChanged += OnTorrentStateChanged;
+                lock (_registering) _managers[infoHash] = manager;
 
-                if (autoStart)
+                if (start is not null)
                 {
-                    await manager.StartAsync();
+                    try { await start(manager); }
+                    catch
+                    {
+                        // DELETE may have already finished. The reservation prevents a replacement
+                        // from appearing before the rollback completes.
+                        if (_managers.ContainsKey(infoHash))
+                            await RemoveAsync(infoHash, deleteFiles: false, CancellationToken.None);
+                        throw;
+                    }
                 }
 
                 if (!descriptor.HasMetadata)
@@ -530,8 +541,7 @@ public sealed class MonoTorrentEngine : ITorrentEngine, IHostedService, IDisposa
         }
         finally
         {
-            // The manager is in _managers now (or the add threw); either way the in-flight reservation is done.
-            _registering.TryRemove(infoHash, out _);
+            lock (_registering) _registering.Remove(infoHash);
         }
     }
 
@@ -611,10 +621,17 @@ public sealed class MonoTorrentEngine : ITorrentEngine, IHostedService, IDisposa
 
             // Drop the torrent from the roster before releasing the engine, so the release below sees the
             // roster this removal leaves behind and tears the engine down when it was the last one.
-            _managers.TryRemove(infoHash, out _);
             manager.TorrentStateChanged -= OnTorrentStateChanged;
-            _completionRaised.TryRemove(infoHash, out _);
-            _addedAt.TryRemove(infoHash, out _);
+            lock (_registering)
+            {
+                // A concurrent DELETE and startup rollback can finish in either order. Only the
+                // operation that still owns this manager can drop its roster entry and metadata.
+                if (!_managers.TryGetValue(infoHash, out var current) || !ReferenceEquals(current, manager))
+                    return;
+                _managers.TryRemove(infoHash, out _);
+                _completionRaised.TryRemove(infoHash, out _);
+                _addedAt.TryRemove(infoHash, out _);
+            }
 
             DeleteResumeData(infoHash);
         }

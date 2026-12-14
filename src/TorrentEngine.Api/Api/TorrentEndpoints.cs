@@ -39,13 +39,7 @@ public static class TorrentEndpoints
 
             if (engine.GetSnapshot(inspected.InfoHash) is not null)
             {
-                return Results.Conflict(new ErrorResponse($"Torrent {inspected.InfoHash} is already registered."));
-            }
-
-            if (settings.MaxActiveTorrents > 0 && engine.GetAllSnapshots().Count >= settings.MaxActiveTorrents)
-            {
-                return Results.Conflict(new ErrorResponse(
-                    $"Active torrent limit reached ({settings.MaxActiveTorrents}). Remove a download before adding another."));
+                return Results.Conflict(new ErrorResponse($"Torrent {inspected.InfoHash} is already registered.", "duplicate"));
             }
 
             if (request.MaxDownloadRate is < 0 || request.MaxUploadRate is < 0)
@@ -75,7 +69,11 @@ public static class TorrentEndpoints
             catch (DuplicateTorrentException exception)
             {
                 // A concurrent add of the same hash raced past the snapshot pre-check above.
-                return Results.Conflict(new ErrorResponse(exception.Message));
+                return Results.Conflict(new ErrorResponse(exception.Message, "duplicate"));
+            }
+            catch (TorrentLimitException exception)
+            {
+                return Results.Conflict(new ErrorResponse(exception.Message, "limit_reached"));
             }
         });
 

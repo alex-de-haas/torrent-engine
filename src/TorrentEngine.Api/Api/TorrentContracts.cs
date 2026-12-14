@@ -16,7 +16,9 @@ public sealed record AddDownloadRequest(
     bool? AutoStart);
 
 /// <summary>Error envelope returned by the control API (<c>{ "error": "..." }</c>).</summary>
-public sealed record ErrorResponse(string Error);
+public sealed record ErrorResponse(string Error,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    string? Code = null);
 
 /// <summary>Body of <c>GET /healthz</c> (<c>{ "status": "ok" }</c>).</summary>
 public sealed record HealthResponse(string Status);
