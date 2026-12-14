@@ -1,6 +1,6 @@
 ---
 created: 2026-07-03
-updated: 2026-10-05
+updated: 2026-12-14
 summary: The HTTP control API and SSE event stream through which consumers drive downloads and the VPN.
 ---
 
@@ -68,12 +68,12 @@ Body (`AddDownloadRequest`); provide **exactly one** of `magnet` / `torrentBase6
 The handler validates before it mutates: it inspects the source to read the info
 hash up front (a bad magnet/`.torrent` — including valid-base64 but garbage bencode
 — is a `400`, not a `500`), rejects a re-add of an already-registered hash with
-`409`, rejects an add that would exceed the active-torrent cap
-(`TORRENT_MAX_ACTIVE`, `0` = unlimited) with `409`, checks the rates, and resolves
-the save directory (an unknown `mountLabel` or an off-mount `savePath` is a `400`) —
-only then does it add to the engine. The engine also reserves the info hash
-atomically, so two concurrent adds of the same hash yield one `200` and one `409`
-rather than a `500`.
+`409`, checks rates and resolves the save directory. The engine reserves both
+the hash and a slot before adding. HTTP 409 responses carry an `error` message and
+a `code` of `duplicate` (registered or in progress) or `limit_reached` (no slots
+left under `TORRENT_MAX_ACTIVE`, where zero means unlimited). A duplicate takes
+precedence over capacity. A client resuming an add can verify registration with
+`GET /downloads/{infoHash}`.
 
 The response is a `TorrentDescriptor` — what is known immediately:
 
@@ -203,7 +203,8 @@ ignore comment lines.
 ## Error envelope
 
 `400`/`409`, and the `404`s of `PUT /vpn/profile`, carry an `ErrorResponse` body,
-`{ "error": "<message>" }`. The message is human-readable and safe to surface to an
+`{ "error": "<message>" }`. The download conflicts described above add a `code`
+field. The message is human-readable and safe to surface to an
 operator (e.g. an unknown `mountLabel` lists the configured labels; an unknown
 profile id lists the known ones). A `404` for an unknown info hash
 (`GET /downloads/{infoHash}` / `…/files`) has an **empty** body — the hash in the
@@ -211,6 +212,8 @@ path is all the context there is. `/healthz` returns
 `{ "status": "ok" }`.
 
 ## Testing Expectations
+
+- Check the reason codes for duplicate and capacity conflicts.
 
 Backend tests use xUnit and Imposter; endpoint tests host `MapTorrentEndpoints` on
 an in-memory `TestServer`. Required coverage:

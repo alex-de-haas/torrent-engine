@@ -1,6 +1,6 @@
 ---
 created: 2026-07-03
-updated: 2026-08-14
+updated: 2026-12-14
 summary: The MonoTorrent ClientEngine wrapper, its settings, lifecycle, event mapping and snapshot derivation.
 ---
 
@@ -107,7 +107,10 @@ event — see [DHT status](../dht/feature.md).
 - **`Inspect(source)`** — parses a magnet or `.torrent` to read its info hash (and,
   for a `.torrent`, size + file list) **without** adding it. The control API uses
   this to fail a bad source or a duplicate add before mutating engine state.
-- **`AddAsync(source, saveDirectory, limits, autoStart, ct)`** — adds the torrent,
+- **`AddAsync(source, saveDirectory, limits, autoStart, ct)`** — reserves the hash and
+  one slot under a single lock. The reservation lasts through startup and rollback,
+  even if a concurrent removal deletes the manager. A published manager and its
+  pending start share one slot. The engine adds the torrent,
   records its `addedAt` before exposing the manager (so any snapshot that observes
   the torrent also observes a stable `addedAt`), wires the state-changed handler,
   optionally starts it, and — for a magnet — kicks off a background
@@ -186,6 +189,11 @@ which the trimmer cannot see, so `TorrentEngine.Api.csproj` roots the
 persistence keeps working. See [Build and deployment](../build-and-deployment/feature.md).
 
 ## Testing Expectations
+
+- Race two different hashes for one slot, repeat a registered hash at capacity
+  and verify a failed registration frees the slot.
+- Remove a torrent during a delayed start. Check that the same hash cannot be reused
+  before rollback finishes, that it counts once toward the limit and that a retry succeeds.
 
 Backend tests use xUnit and Imposter. Required coverage:
 

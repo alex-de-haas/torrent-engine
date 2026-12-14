@@ -8,6 +8,9 @@ public sealed class DuplicateTorrentException(string infoHash)
     public string InfoHash { get; } = infoHash;
 }
 
+public sealed class TorrentLimitException(int limit)
+    : InvalidOperationException($"Active torrent limit reached ({limit}). Remove a download before adding another.");
+
 /// <summary>A file inside a torrent, once the file list is known (immediately for <c>.torrent</c>, after
 /// metadata for magnets). <see cref="RelativePath"/> is relative to the torrent's save directory.</summary>
 public sealed record TorrentFileInfo(int Index, string RelativePath, long Length);

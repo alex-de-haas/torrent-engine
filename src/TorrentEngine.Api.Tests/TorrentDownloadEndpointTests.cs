@@ -112,7 +112,8 @@ public sealed class TorrentDownloadEndpointTests
         var imposter = ITorrentEngine.Imposter();
         imposter.Inspect(Arg<TorrentSource>.Any()).Returns(Descriptor);
         imposter.GetSnapshot(Arg<string>.Any()).Returns((TorrentSnapshot)null!); // the new hash is not registered
-        imposter.GetAllSnapshots().Returns(new[] { Snapshot("existing", "Downloading") }); // already at the cap of 1
+        imposter.AddAsync(Arg<TorrentSource>.Any(), Arg<string>.Any(), Arg<TorrentLimits>.Any(), Arg<bool>.Any(), Arg<CancellationToken>.Any())
+            .Returns(Task.FromException<TorrentDescriptor>(new TorrentLimitException(1)));
 
         var (client, app) = await HostAsync(settings, imposter.Instance());
         await using var _ = app;
@@ -126,6 +127,7 @@ public sealed class TorrentDownloadEndpointTests
         Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
         var body = await response.Content.ReadFromJsonAsync<ErrorBody>();
         Assert.Contains("limit", body!.Error);
+        Assert.Equal("limit_reached", body.Code);
     }
 
     [Fact]
@@ -146,7 +148,8 @@ public sealed class TorrentDownloadEndpointTests
         });
 
         Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
+        Assert.Equal("duplicate", (await response.Content.ReadFromJsonAsync<ErrorBody>())!.Code);
     }
 
-    private sealed record ErrorBody(string Error);
+    private sealed record ErrorBody(string Error, string? Code);
 }
