@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.CompilerServices;
 using MonoTorrent;
 using MonoTorrent.Client;
 using MonoTorrent.Connections;
@@ -615,6 +616,13 @@ public sealed class MonoTorrentEngine : ITorrentEngine, IHostedService, IDisposa
                     _logger.LogWarning(exception, "Stopping torrent {InfoHash} before removal failed; removing anyway.", infoHash);
                 }
 
+                // Stop can skip StoppingMode (e.g. already stopped after a hash check), and
+                // RemoveAsync alone leaves the shared disk writer's handles open. On WSL
+                // a consumer can then move the file but cannot open it at its new name.
+                // Fail removal if the drain fails so the caller can retry before moving.
+                if (manager.HasMetadata)
+                    await CloseFilesAsync(engine.DiskManager, manager);
+
                 var mode = (deleteFiles ? RemoveMode.DownloadedDataOnly : RemoveMode.KeepAllData) | RemoveMode.CacheDataOnly;
                 await engine.RemoveAsync(manager, mode);
             }
@@ -643,6 +651,12 @@ public sealed class MonoTorrentEngine : ITorrentEngine, IHostedService, IDisposa
             }
         }
     }
+
+    // MonoTorrent 3.0.2 exposes FlushAsync publicly, but only its internal CloseFilesAsync
+    // drains pending I/O and closes the per-file streams on the disk loop. Keep the
+    // binding strongly typed for Native AOT and covered by the real-engine lifecycle test.
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "CloseFilesAsync")]
+    private static extern Task CloseFilesAsync(DiskManager disk, ITorrentManagerInfo manager);
 
     /// <summary>Deletes the persisted fast-resume file for an info hash, if present.</summary>
     private void DeleteResumeData(string infoHash)
