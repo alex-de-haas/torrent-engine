@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.Extensions.Logging.Abstractions;
 using TorrentEngine.Api.Torrents;
 
@@ -45,6 +47,42 @@ public sealed class EngineLifecycleTests : IDisposable
             autoStart: false, CancellationToken.None);
 
     private string StateFile => Path.Combine(_appData, "torrent-engine", "engine-state.bin");
+
+    [Fact]
+    public async Task RemovingStoppedTorrent_ReleasesCheckedFileWhileEngineStaysAlive()
+    {
+        var engine = NewEngine(enableDht: false);
+        await engine.StartAsync(default);
+        await AddAsync(engine, 1);
+        byte[] content = "abc"u8.ToArray();
+        byte[] metadata = [
+            .. Encoding.ASCII.GetBytes("d4:infod6:lengthi3e4:name9:movie.mkv12:piece lengthi16384e6:pieces20:"),
+            .. SHA1.HashData(content), .. "ee"u8,
+        ];
+        var download = Path.Combine(_appData, "downloads");
+        var source = Path.Combine(download, "movie.mkv");
+        await File.WriteAllBytesAsync(source, content);
+        MonoTorrent.Client.DiskManager? disk = null;
+        var descriptor = await engine.AddCoreAsync(new TorrentSource.File(metadata, "movie.torrent"),
+            download, new(0, 0), async manager =>
+            {
+                disk = manager.Engine!.DiskManager;
+                await manager.HashCheckAsync(autoStart: false);
+                Assert.True(manager.Complete);
+            }, default);
+        Assert.NotNull(disk);
+        Assert.True(disk.OpenFiles > 0);
+
+        await engine.StopAsync(descriptor.InfoHash, default);
+        await engine.RemoveAsync(descriptor.InfoHash, deleteFiles: false, default);
+
+        Assert.True(engine.IsEngineRunning);
+        Assert.NotNull(engine.GetSnapshot(HashOf(1)));
+        Assert.Equal(0, disk.OpenFiles);
+        var placed = Path.Combine(_appData, "placed.mkv");
+        File.Move(source, placed);
+        Assert.Equal(content, await File.ReadAllBytesAsync(placed));
+    }
 
     [Fact]
     public async Task ConcurrentDistinctHashes_CompeteForOneSlot_DuplicateStillRecognized()

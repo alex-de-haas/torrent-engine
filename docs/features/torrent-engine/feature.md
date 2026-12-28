@@ -1,6 +1,6 @@
 ---
 created: 2026-07-03
-updated: 2026-12-14
+updated: 2026-12-27
 summary: The MonoTorrent ClientEngine wrapper, its settings, lifecycle, event mapping and snapshot derivation.
 ---
 
@@ -119,7 +119,11 @@ event — see [DHT status](../dht/feature.md).
 - **`PauseAsync` / `ResumeAsync` / `StopAsync`** — map to the MonoTorrent manager
   (`PauseAsync` / `StartAsync` / `StopAsync`); all no-op for an unknown hash.
 - **`RemoveAsync(infoHash, deleteFiles, ct)`** — stops the torrent (unless already
-  stopped/errored), removes it from the engine (`DownloadedDataOnly` when
+  stopped/errored). For torrents with metadata, it drains pending disk operations
+  and closes the torrent's files even if the manager was already stopped.
+  A close failure leaves the torrent registered for retry. This allows a consumer
+  to move retained files on a WSL mount and open them at the new path while
+  other torrents keep running. Removal then unregisters the torrent (`DownloadedDataOnly` when
   `deleteFiles`, else `KeepAllData`, always `| CacheDataOnly`), and clears the
   persisted fast-resume file for that hash. Removal proceeds even if the stop fails.
 - **`GetSnapshot` / `GetAllSnapshots` / `GetFiles`** — read-only live views;
@@ -205,6 +209,9 @@ Backend tests use xUnit and Imposter. Required coverage:
   complete.
 - `RemoveAsync` clears fast-resume and per-hash bookkeeping, and tolerates a
   never-started / unknown hash.
+- After checking a file locally, remove the stopped torrent while another torrent
+  keeps the engine alive. Verify its disk handles are closed before moving the
+  retained file and opening it at the destination.
 - The engine lifecycle: no engine at zero torrents, constructed on the first add,
   disposed after the last removal, and rebuilt cleanly across repeated add/remove
   cycles.
